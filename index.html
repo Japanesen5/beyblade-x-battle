@@ -172,7 +172,8 @@
     font-size:clamp(52px,16cqw,190px); letter-spacing:.02em;
     background:linear-gradient(100deg,var(--cyan) 5%,var(--violet) 52%,var(--pink) 95%);
     -webkit-background-clip:text; background-clip:text; color:transparent;
-    filter:drop-shadow(0 4px 0 rgba(0,0,0,.75)) drop-shadow(0 0 26px rgba(139,92,255,.55));
+    /* Clean word only: no shadow, glow or reflection under the countdown. */
+    filter:none; text-shadow:none;
   }
   #countWord.big{ font-size:clamp(110px,32cqw,340px); }
   #countWord.show{ opacity:1; }
@@ -788,7 +789,8 @@
   var compCtx = compCanvas.getContext ? compCanvas.getContext("2d") : null;
   var compActive = false, compRaf = null, compFrames = 0, compLayout = null,
       compStream = null, compFallback = false, compDotsPos = null,
-      recAudioDest = null;
+      recAudioDest = null, recKeepAlive = null,
+      lastPaintAt = 0, paintWatchdog = null;
   /* Countdown word state for the canvas, mirroring the on-screen word */
   var overlayBeat = -1, overlayBeatAt = 0, overlayFadeAt = 0;
   var railLeftEl = document.querySelector(".rail.left"),
@@ -961,15 +963,17 @@
     grad.addColorStop(.52, "#8b5cff");
     grad.addColorStop(.95, "#ff2e88");
     ctx.fillStyle = grad;
-    ctx.shadowColor = "rgba(139,92,255,.55)"; ctx.shadowBlur = 26;
-    ctx.fillText(text, 0, 0, L.W * .96);
-    ctx.shadowColor = "rgba(0,0,0,.75)"; ctx.shadowBlur = 0; ctx.shadowOffsetY = 4;
+    /* Clean word only in the saved clip too: one pass, no shadow,
+       glow, offset copy or reflection under the countdown. */
+    ctx.shadowColor = "rgba(0,0,0,0)";
+    ctx.shadowBlur = 0; ctx.shadowOffsetX = 0; ctx.shadowOffsetY = 0;
     ctx.fillText(text, 0, 0, L.W * .96);
     ctx.restore();
   }
   function paintComposite(now){
     var L = compLayout, ctx = compCtx;
     if (!L || !ctx) return;
+    lastPaintAt = now;
     ctx.setTransform(compCanvas.width / L.W, 0, 0, compCanvas.height / L.H, 0, 0);
     ctx.fillStyle = "#000";
     ctx.fillRect(0, 0, L.W, L.H);
@@ -1008,12 +1012,25 @@
     compCanvas.width = Math.max(2, Math.round(compLayout.W * k / 2) * 2);
     compCanvas.height = Math.max(2, Math.round(compLayout.H * k / 2) * 2);
     compActive = true;
+    lastPaintAt = 0;
     paintComposite(performance.now());
-    (function loop(){
+    /* Paint at most ~60fps even on a 120Hz screen: painting the full
+       composite canvas at display rate plus encoding can overload the
+       phone encoder mid-battle and get the recording cut off. */
+    (function loop(now){
       if (!compActive) return;
-      paintComposite(performance.now());
+      if (!now || now - lastPaintAt >= 15)
+        paintComposite(now || performance.now());
       compRaf = requestAnimationFrame(loop);
     })();
+    /* If requestAnimationFrame is throttled (screen dimming, host app),
+       keep painting from a timer so the canvas track never goes idle
+       and ends the recording early. */
+    clearInterval(paintWatchdog);
+    paintWatchdog = setInterval(function(){
+      if (compActive && performance.now() - lastPaintAt > 250)
+        paintComposite(performance.now());
+    }, 250);
     var s = null;
     try { s = compCanvas.captureStream(60); }
     catch(e){ try { s = compCanvas.captureStream(); } catch(e2){ s = null; } }
@@ -1031,7 +1048,21 @@
         recAudioDest = audioCtx.createMediaStreamDestination();
         var at = recAudioDest.stream.getAudioTracks()[0];
         if (at) s.addTrack(at);
-      } catch(e){ recAudioDest = null; }
+        /* Keep the audio track alive for the WHOLE battle. The countdown
+           voices end right after SHOOT; if the destination then sits
+           idle, Safari can end the audio track and MediaRecorder stops
+           with it — the clip ends just after launch and the rest of the
+           battle is never recorded. A silent oscillator feeding the
+           destination keeps the track live until manual stop. */
+        var osc = audioCtx.createOscillator();
+        var gain = audioCtx.createGain();
+        gain.gain.value = 0;
+        osc.frequency.value = 440;
+        osc.connect(gain);
+        gain.connect(recAudioDest);
+        osc.start();
+        recKeepAlive = { osc:osc, gain:gain };
+      } catch(e){ recAudioDest = null; recKeepAlive = null; }
     }
     return s;
   }
@@ -1039,6 +1070,13 @@
     compActive = false;
     if (compRaf) cancelAnimationFrame(compRaf);
     compRaf = null;
+    clearInterval(paintWatchdog);
+    paintWatchdog = null;
+    if (recKeepAlive){
+      try { recKeepAlive.osc.stop(); } catch(e){}
+      try { recKeepAlive.osc.disconnect(); recKeepAlive.gain.disconnect(); } catch(e){}
+      recKeepAlive = null;
+    }
     recAudioDest = null;
     if (compStream){
       compStream.getTracks().forEach(function(t){ t.stop(); });
@@ -1058,26 +1096,74 @@
     }
     return "";
   }
-  function startRecording(){
-    chunks = [];
+  /* Recording runs from GO SHOOT until the user presses 完場 — nothing
+     else may end it: no countdown stage, no slow-motion stage, no
+     timer. If the browser's MediaRecorder stops on its own mid-battle
+     (encoder error, a track ending, Safari quirks after the countdown
+     voice finishes), the finished piece is kept as one segment and a
+     new segment starts immediately, so footage keeps being captured
+     until manual stop. Segments of one battle are listed together as
+     第 N 場（第 x/y 段）; normally there is exactly one segment. */
+  var recordingWanted = false, manualStop = false, recSegments = [],
+      segmentStartAt = 0, segmentChunks = null, restartCount = 0,
+      restarting = false, recWatchdog = null, inactiveSince = 0,
+      wakeLock = null;
+  window.__recLog = { state:"idle", segments:0, restarts:0, manualStop:false };
+  function recLog(state){
+    window.__recLog = { state:state, segments:recSegments.length,
+                        restarts:restartCount, manualStop:manualStop };
+  }
+  function acquireWakeLock(){
+    try {
+      if (navigator.wakeLock && navigator.wakeLock.request && !wakeLock){
+        navigator.wakeLock.request("screen").then(function(lock){
+          wakeLock = lock;
+          lock.addEventListener("release", function(){
+            if (wakeLock === lock) wakeLock = null;
+          });
+        }).catch(function(){});
+      }
+    } catch(e){}
+  }
+  function releaseWakeLock(){
+    if (wakeLock){ try { wakeLock.release(); } catch(e){} wakeLock = null; }
+  }
+  document.addEventListener("visibilitychange", function(){
+    if (!document.hidden && recordingWanted) acquireWakeLock();
+  });
+
+  function startSegment(){
     compFallback = false;
-    if (!stream || !window.MediaRecorder) return false;
     var mime = pickMime();
-    var opts = mime ? { mimeType:mime, videoBitsPerSecond:16000000 }
-                    : { videoBitsPerSecond:16000000 };
+    /* 10 Mbps is plenty for the 1280px composite and far kinder to the
+       phone encoder than 16 Mbps during high-speed motion. */
+    var opts = mime ? { mimeType:mime, videoBitsPerSecond:10000000 }
+                    : { videoBitsPerSecond:10000000 };
     /* First choice: the composite canvas (camera + interface + voice).
        If this browser cannot record it, fall back to the camera stream
        so the battle is still recorded, just without the interface. */
     compStream = startComposite();
     var attempts = compStream ? [compStream, stream] : [stream];
+    var segChunks = [];
+    segmentChunks = segChunks;
+    chunks = segChunks;
     recorder = null;
     for (var i = 0; i < attempts.length; i++){
-      chunks = [];
+      segChunks.length = 0;
       try {
-        recorder = new MediaRecorder(attempts[i], opts);
-        recorder.ondataavailable = function(e){ if (e.data && e.data.size) chunks.push(e.data); };
-        recorder.onstop = finishRecording;
-        recorder.start(250);
+        var rec = new MediaRecorder(attempts[i], opts);
+        rec.ondataavailable = function(e){
+          if (e.data && e.data.size) segChunks.push(e.data);
+        };
+        rec.onerror = function(){
+          /* onstop (or the watchdog) segment-restarts; never end here. */
+          recLog("error-restarting");
+        };
+        rec.onstop = function(){ onRecorderStop(rec, segChunks); };
+        rec.start(1000);
+        recorder = rec;
+        segmentStartAt = performance.now();
+        inactiveSince = 0;
         break;
       } catch(e){
         recorder = null;
@@ -1092,45 +1178,166 @@
       return false;
     }
     if (!compStream) compFallback = true;
+    recLog("recording");
+    return true;
+  }
+
+  function startRecording(){
+    recSegments = [];
+    restartCount = 0;
+    manualStop = false;
+    restarting = false;
+    if (!stream || !window.MediaRecorder) return false;
+    recordingWanted = true;
     recordStartAt = performance.now();
+    if (!startSegment()){
+      recordingWanted = false;
+      return false;
+    }
     recBadge.classList.add("on");
     recTime.textContent = "REC 00:00";
+    clearInterval(recTimer);
     recTimer = setInterval(function(){
       recTime.textContent = "REC " + fmtTime((performance.now()-recordStartAt)/1000);
     }, 250);
+    clearInterval(recWatchdog);
+    recWatchdog = setInterval(recordingWatchdog, 1000);
+    acquireWakeLock();   /* screen must not sleep mid-battle */
     return true;
   }
-  function finishRecording(){
-    clearInterval(recTimer); recBadge.classList.remove("on");
-    var duration = (performance.now()-recordStartAt)/1000;
-    /* Composite clips run at the display refresh rate, which may be
-       below the camera rate — report (and slow-motion from) the rate
-       actually painted into the clip. */
+
+  function onRecorderStop(rec, segChunks){
+    if (recorder === rec) recorder = null;
+    var duration = Math.max(0, (performance.now() - segmentStartAt) / 1000);
+    /* Composite clips run at the painted rate, which may be below the
+       camera rate — report (and slow-motion from) the rate actually
+       painted into the clip. */
     var paintedFps = duration > 0 ? Math.round(compFrames / duration) : 0;
-    var clipFps = compFallback ? actualFps
-                               : Math.min(120, paintedFps || actualFps);
-    var wasComposite = !compFallback;
+    var wasComposite = !compFallback && !!compStream;
+    var clipFps = wasComposite ? Math.min(120, paintedFps || actualFps)
+                               : actualFps;
+    var segOffset = Math.max(0, (segmentStartAt - recordStartAt) / 1000);
     stopComposite();
-    var type = (recorder && recorder.mimeType) || (chunks[0] && chunks[0].type) || "video/webm";
-    var blob = new Blob(chunks, { type:type });
-    var ext = type.indexOf("mp4") >= 0 ? "mp4" : "webm";
-    var match = {
-      n: matches.length + 1,
-      url: URL.createObjectURL(blob),
-      blob: blob,
-      type: type,
-      ext: ext,
-      shootOffset: shootOffsetSec,
-      fps: clipFps,
-      composite: wasComposite,
-      duration: duration,
-      scoreText: $("nameLeft").value + " " + scores.left + " : " + scores.right + " " + $("nameRight").value
-    };
-    matches.push(match);
+    var type = rec.mimeType || (segChunks[0] && segChunks[0].type) || "video/webm";
+    if (segChunks.length){
+      var blob = new Blob(segChunks, { type:type });
+      if (blob.size){
+        recSegments.push({
+          blob: blob, type: type,
+          ext: type.indexOf("mp4") >= 0 ? "mp4" : "webm",
+          duration: duration, fps: clipFps, composite: wasComposite,
+          offset: segOffset,
+          scoreText: $("nameLeft").value + " " + scores.left + " : " +
+                     scores.right + " " + $("nameRight").value
+        });
+      }
+    }
+    if (recordingWanted && !manualStop){
+      /* The recorder stopped by itself — the battle is NOT over.
+         Keep the REC badge and timer running and start the next
+         segment straight away; only 完場 ends the recording. */
+      restartCount++;
+      recLog("restarting");
+      if (restartCount <= 2)
+        setStatus("<b>錄影續錄中</b>，撳完場先停");
+      restarting = true;
+      setTimeout(function(){
+        restarting = false;
+        if (recordingWanted && !manualStop && !recorder && stream){
+          if (!startSegment()) recLog("restart-failed-retrying");
+          /* a failed restart is retried by the watchdog every second */
+        }
+      }, 300);
+      return;
+    }
+    finalizeRecording();
+  }
+
+  function recordingWatchdog(){
+    /* A manual stop whose onstop never arrives still finalizes. */
+    if (recorder && recorder.state === "inactive"){
+      if (!inactiveSince) inactiveSince = performance.now();
+      else if (performance.now() - inactiveSince > 1500){
+        var rec = recorder, segChunks = segmentChunks;
+        rec.onstop = null;   /* we are handling it; no double finalize */
+        inactiveSince = 0;
+        onRecorderStop(rec, segChunks);
+        return;
+      }
+    } else {
+      inactiveSince = 0;
+    }
+    if (!recordingWanted || manualStop) return;
+    acquireWakeLock();
+    if (typeof audioCtx !== "undefined" && audioCtx &&
+        audioCtx.state === "suspended"){
+      var p = audioCtx.resume();
+      if (p && p.catch) p.catch(function(){});
+    }
+    if (!recorder && !restarting){
+      /* Recorder died without an onstop: restart the segment. */
+      restarting = true;
+      setTimeout(function(){
+        restarting = false;
+        if (recordingWanted && !manualStop && !recorder && stream)
+          startSegment();
+      }, 100);
+      return;
+    }
+    if (recorder && recorder.state === "recording" && compStream){
+      var ended = compStream.getTracks().some(function(t){
+        return t.readyState === "ended";
+      });
+      if (ended){
+        /* A dead track would silently freeze the clip; roll over to a
+           fresh segment instead of losing the rest of the battle. */
+        try { recorder.stop(); } catch(e){}
+      }
+    }
+  }
+
+  function finalizeRecording(){
+    recordingWanted = false;
+    manualStop = false;
+    restarting = false;
+    clearInterval(recTimer);
+    clearInterval(recWatchdog);
+    recBadge.classList.remove("on");
+    releaseWakeLock();
+    if (!recSegments.length){
+      recLog("finished-empty");
+      setStatus("呢場冇錄影");
+      return;
+    }
+    var base = (matches.length ? matches[matches.length - 1].n : 0) + 1;
+    var total = recSegments.length;
+    var created = [];
+    recSegments.forEach(function(seg, i){
+      var shootRel = shootOffsetSec - seg.offset;
+      var match = {
+        n: base, part: i + 1, parts: total,
+        url: URL.createObjectURL(seg.blob),
+        blob: seg.blob, type: seg.type, ext: seg.ext,
+        /* Only the segment containing SHOOT gets the slow-motion mark;
+           later segments play straight through from their start. */
+        shootOffset: (shootRel >= 0 && shootRel <= seg.duration + 1)
+                     ? shootRel : Infinity,
+        fps: seg.fps, composite: seg.composite, duration: seg.duration,
+        scoreText: seg.scoreText
+      };
+      matches.push(match);
+      created.push(match);
+    });
+    recSegments = [];
     matchCount.textContent = matches.length;
     matchCount.style.display = "block";
     renderMatchList();
-    openReplay(match);
+    recLog("finished");
+    window.__recLog.segments = created.length;
+    openReplay(created[0]);
+    if (created.length > 1)
+      setStatus("今場錄影分咗 <b>" + created.length +
+                " 段</b>，喺錄影清單逐段睇／儲存");
   }
   var SVG_PLAY = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4l13 8-13 8z"/></svg>';
   var SVG_DL = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5M12 15V3"/></svg>';
@@ -1142,7 +1349,9 @@
       div.className = "match-item";
       var meta = document.createElement("span");
       meta.className = "meta";
-      meta.innerHTML = "<b>第 " + m.n + " 場</b> · " + fmtTime(m.duration) +
+      meta.innerHTML = "<b>第 " + m.n + " 場" +
+        (m.parts > 1 ? "（第" + m.part + "/" + m.parts + "段）" : "") +
+        "</b> · " + fmtTime(m.duration) +
         (m.fps ? " · " + m.fps + " fps" : "") +
         (m.composite ? " · 含介面" : "") + " · " + m.scoreText;
       var play = document.createElement("button");
@@ -1175,7 +1384,8 @@
     $("saveOverlay").classList.remove("on");
   });
   function downloadMatch(m){
-    var filename = "beyblade-x-match-" + m.n + "." + m.ext;
+    var filename = "beyblade-x-match-" + m.n +
+      (m.parts > 1 ? "-part" + m.part : "") + "." + m.ext;
     var file = null;
     try { file = new File([m.blob], filename, { type:m.type || m.blob.type }); }
     catch(e){ file = null; }
@@ -1293,7 +1503,9 @@
       recordStartAt = performance.now();
       setStatus(stream ? "<b>呢個瀏覽器錄唔到影</b>" : "未開鏡頭，只做倒數");
     } else if (compFallback){
-      setStatus("<b>呢部裝置合成唔到介面</b>，今場只錄鏡頭畫面");
+      setStatus("<b>呢部裝置合成唔到介面</b>，今場只錄鏡頭畫面，撳完場先停");
+    } else {
+      setStatus("錄影中，撳<b>完場</b>先停");
     }
     beatDots.classList.add("on");
     var dots = beatDots.children;
@@ -1360,7 +1572,7 @@
   }
 
   startBtn.addEventListener("click", function(){
-    if (battling) return;
+    if (battling || recorder || recordingWanted) return;
     ensureAudio();
     /* Best effort: go fullscreen + lock landscape where the browser allows.
        iPhone Safari allows neither for a web page, so the layout itself is
@@ -1392,9 +1604,27 @@
     camBtn.disabled = false; wideBtn.disabled = false;
     flipBtn.disabled = !stream;
     if (!shootDone) shootOffsetSec = (performance.now() - recordStartAt) / 1000;
-    if (recorder && recorder.state !== "inactive"){
-      recorder.stop();   // finishRecording opens the replay
+    /* 完場 is the one and only manual end of the recording. Flag it
+       BEFORE stopping so the onstop handler finalizes (opens replay)
+       instead of segment-restarting. */
+    manualStop = true;
+    recordingWanted = false;
+    recLog("manual-stop");
+    if (recorder){
+      if (recorder.state !== "inactive"){
+        try { recorder.requestData(); } catch(e){}
+        try { recorder.stop(); } catch(e){}
+      }
+      /* If already inactive, its onstop is on the way and finalizes;
+         the watchdog forces finalize if that event never arrives. */
+    } else if (recSegments.length){
+      finalizeRecording();
     } else {
+      manualStop = false;
+      clearInterval(recTimer);
+      clearInterval(recWatchdog);
+      recBadge.classList.remove("on");
+      releaseWakeLock();
       setStatus("呢場冇錄影");
     }
   });
@@ -1430,8 +1660,12 @@
     durTimeEl.textContent = fmtTime(dur);
     curTimeEl.textContent = fmtTime(replayVideo.currentTime);
     if (!scrubbing && dur > 0) setSeekUI(replayVideo.currentTime / dur);
-    if (currentMatch && dur > 0)
+    if (currentMatch && dur > 0 && isFinite(currentMatch.shootOffset)){
+      shootMark.style.display = "block";
       shootMark.style.left = Math.min(100, currentMatch.shootOffset / dur * 100) + "%";
+    } else {
+      shootMark.style.display = "none";
+    }
   }
   function replayUiLoop(){
     if (!stage.classList.contains("replaying")){ replayRaf = null; return; }
@@ -1471,7 +1705,8 @@
     slowBadge.classList.remove("on");
     replayVideo.ontimeupdate = onReplayTime;
     if (!replayRaf) replayRaf = requestAnimationFrame(replayUiLoop);
-    var startAt = Math.max(0, match.shootOffset - 0.4);
+    var startAt = isFinite(match.shootOffset)
+      ? Math.max(0, match.shootOffset - 0.4) : 0;
     function seekAndPlay(){
       replayVideo.ontimeupdate = onReplayTime;
       markFrameShape(replayVideo);
